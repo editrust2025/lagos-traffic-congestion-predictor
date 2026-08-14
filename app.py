@@ -201,7 +201,7 @@ if "tomtom_destination_results" not in st.session_state:
 # ============================================================
 
 def search_lagos_locations(query, api_key, limit=5):
-    """Search for locations inside the Lagos operating area only."""
+    """Return multiple Nigerian/TomTom matches, prioritising Lagos."""
     search_query = query.strip()
 
     if not search_query:
@@ -213,21 +213,12 @@ def search_lagos_locations(query, api_key, limit=5):
         f"{search_query}.json"
     )
 
-    # Lagos metro bounding box:
-    # North: 6.80, South: 6.25
-    # West: 2.90, East: 3.85
-    #
-    # TomTom documents topLeft + btmRight as a hard bounding-box
-    # filter for search results.
     response = requests.get(
         url,
         params={
             "key": api_key,
             "countrySet": "NG",
             "limit": max(1, min(int(limit), 10)),
-            "topLeft": "6.80,2.90",
-            "btmRight": "6.25,3.85",
-            "language": "en-GB",
         },
         timeout=15,
     )
@@ -246,17 +237,6 @@ def search_lagos_locations(query, api_key, limit=5):
         if lat is None or lon is None:
             continue
 
-        lat = float(lat)
-        lon = float(lon)
-
-        # Defensive validation in case the API returns anything
-        # outside the requested search area.
-        if not (
-            6.25 <= lat <= 6.80
-            and 2.90 <= lon <= 3.85
-        ):
-            continue
-
         country_code = (
             address.get("countryCode", "") or ""
         ).upper()
@@ -269,31 +249,32 @@ def search_lagos_locations(query, api_key, limit=5):
             address.get("municipality", "") or ""
         )
 
+        if country_code and country_code != "NG":
+            continue
+
+        is_lagos = (
+            "lagos" in freeform.lower()
+            or "lagos" in municipality.lower()
+            or "lagos" in search_query.lower()
+        )
+
         results.append({
-            "lat": lat,
-            "lon": lon,
+            "lat": float(lat),
+            "lon": float(lon),
             "address": freeform or search_query,
             "municipality": municipality,
             "country_code": country_code,
-            "is_lagos": True,
+            "is_lagos": is_lagos,
         })
 
-    # Remove duplicate formatted addresses while preserving order.
-    unique_results = []
-    seen = set()
-
-    for item in results:
-        key = (
-            round(item["lat"], 6),
-            round(item["lon"], 6),
+    results.sort(
+        key=lambda item: (
+            not item["is_lagos"],
             item["address"].lower(),
         )
+    )
 
-        if key not in seen:
-            seen.add(key)
-            unique_results.append(item)
-
-    return unique_results
+    return results
 
 
 def geocode_lagos_location(query, api_key, selected_index=0):
@@ -330,8 +311,7 @@ def geocode_lagos_location(query, api_key, selected_index=0):
 
 
 def get_tomtom_route(origin, destination, api_key):
-    """Calculate a live traffic-aware Lagos route."""
-
+    # Accept either a selected location dictionary or free text.
     if isinstance(origin, dict):
         origin_position = origin
     else:
@@ -343,7 +323,9 @@ def get_tomtom_route(origin, destination, api_key):
     if not origin_position:
         raise ValueError(
             f"TomTom could not find the starting location "
-            f"'{origin}' inside the Lagos search area."
+            f"'{origin}'. Use Find Locations and select a "
+            f"matching result, or try a fuller address such as "
+            f"'Ajangbadi, Lagos, Nigeria'."
         )
 
     if isinstance(destination, dict):
@@ -357,25 +339,9 @@ def get_tomtom_route(origin, destination, api_key):
     if not destination_position:
         raise ValueError(
             f"TomTom could not find the destination "
-            f"'{destination}' inside the Lagos search area."
+            f"'{destination}'. Use Find Locations and select a "
+            f"matching result, or try a fuller address."
         )
-
-    # Final geographic safety check.
-    for label, position in (
-        ("starting location", origin_position),
-        ("destination", destination_position),
-    ):
-        lat = float(position["lat"])
-        lon = float(position["lon"])
-
-        if not (
-            6.25 <= lat <= 6.80
-            and 2.90 <= lon <= 3.85
-        ):
-            raise ValueError(
-                f"The selected {label} is outside the "
-                f"Lagos operating area."
-            )
 
     route_url = (
         "https://api.tomtom.com/"
@@ -393,96 +359,544 @@ def get_tomtom_route(origin, destination, api_key):
             "key": api_key,
             "traffic": "true",
             "routeType": "fastest",
-            "travelMode": "car",
-            "routeRepresentation": "polyline",
         },
         timeout=20,
     )
-
-    if not response.ok:
-        try:
-            error_data = response.json()
-            error_message = (
-                error_data.get("detailedError", {})
-                .get("message")
-            )
-
-            if not error_message:
-                error_message = str(error_data)
-
-        except ValueError:
-            error_message = response.text.strip()
-
-        raise RuntimeError(
-            f"TomTom routing error "
-            f"(HTTP {response.status_code}): "
-            f"{error_message or 'Unknown error'}"
-        )
+    response.raise_for_status()
 
     data = response.json()
     routes = data.get("routes", [])
 
     if not routes:
         raise ValueError(
-            "TomTom returned no route between the "
-            "selected Lagos locations."
+            "TomTom could not calculate a route."
         )
 
     route = routes[0]
     summary = route["summary"]
 
+    # TomTom returns route geometry as points inside route legs.
     route_points = []
 
     for leg in route.get("legs", []):
-
         for point in leg.get("points", []):
+            if "latitude" in point and "longitude" in point:
+                route_points.append(
+                    [
+                        float(point["longitude"]),
+                        float(point["latitude"]),
+                    ]
+                )
 
-            if (
-                "latitude" in point
-                and "longitude" in point
-            ):
-                route_points.append([
-                    float(point["longitude"]),
-                    float(point["latitude"]),
-                ])
-
-    distance_km = (
-        float(summary["lengthInMeters"]) / 1000
-    )
+    distance_km = float(
+        summary["lengthInMeters"]
+    ) / 1000
 
     travel_seconds = float(
         summary["travelTimeInSeconds"]
     )
 
     traffic_seconds = float(
-        summary.get(
-            "trafficDelayInSeconds",
-            0,
-        )
+        summary.get("trafficDelayInSeconds", 0)
     )
 
     normal_seconds = max(
         travel_seconds - traffic_seconds,
-        0,
+        0
     )
+
+    delay_ratio = (traffic_seconds / normal_seconds) if normal_seconds > 0 else 0.0
 
     return {
         "origin": origin_position,
         "destination": destination_position,
-        "origin_label": origin_position.get(
-            "address",
-            "Starting location",
-        ),
-        "destination_label": destination_position.get(
-            "address",
-            "Destination",
-        ),
+        "origin_label": origin_position["address"],
+        "destination_label": destination_position["address"],
         "points": route_points,
         "distance_km": distance_km,
         "travel_minutes": travel_seconds / 60,
         "normal_minutes": normal_seconds / 60,
         "delay_minutes": traffic_seconds / 60,
+        "traffic_delay_ratio": delay_ratio,
     }
+
+
+
+
+MODEL_ROUTES = [
+    "Lekki-Epe Expressway",
+    "Ajah-VI",
+    "Apapa-Oshodi Expressway",
+    "Badagry Expressway",
+    "Agege Motor Road",
+    "Ikorodu Road",
+    "Ojota-Ketu",
+    "Ikeja-Airport Road",
+    "Mile 2-Apapa",
+    "Third Mainland Bridge",
+]
+
+ROUTE_ALIASES = {
+    "Lekki-Epe Expressway": ["lekki", "epe", "lekki phase", "sangotedo", "ajah lekki"],
+    "Ajah-VI": ["ajah", "victoria island", "vi", "oniru", "ikoyi"],
+    "Apapa-Oshodi Expressway": ["apapa", "oshodi", "ilasa", "ilesha", "oshodi-apapa"],
+    "Badagry Expressway": ["badagry", "festac", "amowo", "mile 2 badagry"],
+    "Agege Motor Road": ["agege", "ogba", "pen cinema", "ifako", "mangoro"],
+    "Ikorodu Road": ["ikorodu", "mile 12", "ketu ikorodu", "palmgrove", "anthony"],
+    "Ojota-Ketu": ["ojota", "ketu", "ojota-ketu", "ketu ojota"],
+    "Ikeja-Airport Road": ["ikeja", "airport", "mmia", "murtala muhammad", "international airport", "airport road"],
+    "Mile 2-Apapa": ["mile 2", "mile2", "apapa", "apapa port", "tin can"],
+    "Third Mainland Bridge": ["third mainland", "third mainland bridge", "unilag", "yaba", "surulere", "lagos island"],
+}
+
+# More-specific aliases must win when a location contains a shared word such as Apapa.
+ROUTE_PRIORITY = [
+    "Ikeja-Airport Road", "Third Mainland Bridge", "Mile 2-Apapa",
+    "Apapa-Oshodi Expressway", "Lekki-Epe Expressway", "Ajah-VI",
+    "Badagry Expressway", "Agege Motor Road", "Ikorodu Road", "Ojota-Ketu"
+]
+
+def infer_model_route(origin_label, destination_label):
+    """
+    Map the SAME TomTom origin/destination journey to one of the
+    10 route categories used by the trained XGBoost model.
+
+    Matching is based on both endpoints independently.
+    The model route is NOT selected separately from the TomTom journey.
+    """
+
+    origin = str(origin_label or "").lower()
+    destination = str(destination_label or "").lower()
+
+    # ---------------------------------------------------------
+    # Endpoint aliases for the 10 routes in the training data
+    # ---------------------------------------------------------
+
+    ROUTE_ENDPOINTS = {
+        "Lekki-Epe Expressway": {
+            "origin": [
+                "lekki",
+                "lekki phase",
+                "sangotedo",
+                "ajapandi",
+                "ajah"
+            ],
+            "destination": [
+                "epe",
+                "ibeju",
+                "ibeju-lekki"
+            ]
+        },
+
+        "Ajah-VI": {
+            "origin": [
+                "ajah",
+                "lekki",
+                "sangotedo",
+                "ikota"
+            ],
+            "destination": [
+                "victoria island",
+                "vi",
+                "oniru",
+                "ikoyi",
+                "marina"
+            ]
+        },
+
+        "Apapa-Oshodi Expressway": {
+            "origin": [
+                "apapa",
+                "oshodi",
+                "ilasa",
+                "ilesha"
+            ],
+            "destination": [
+                "apapa",
+                "oshodi",
+                "ilasa",
+                "ilesha"
+            ]
+        },
+
+        "Badagry Expressway": {
+            "origin": [
+                "badagry",
+                "festac",
+                "amowo",
+                "mile 2",
+                "mile2"
+            ],
+            "destination": [
+                "badagry",
+                "festac",
+                "amowo",
+                "mile 2",
+                "mile2"
+            ]
+        },
+
+        "Agege Motor Road": {
+            "origin": [
+                "agege",
+                "ogba",
+                "pen cinema",
+                "ifako",
+                "mangoro"
+            ],
+            "destination": [
+                "agege",
+                "ogba",
+                "pen cinema",
+                "ifako",
+                "mangoro",
+                "ikeja"
+            ]
+        },
+
+        "Ikorodu Road": {
+            "origin": [
+                "ikorodu",
+                "mile 12",
+                "mile12",
+                "palmgrove",
+                "anthony"
+            ],
+            "destination": [
+                "ikorodu",
+                "mile 12",
+                "mile12",
+                "palmgrove",
+                "anthony",
+                "ketu"
+            ]
+        },
+
+        "Ojota-Ketu": {
+            "origin": [
+                "ojota",
+                "ketu",
+                "mile 12",
+                "mile12"
+            ],
+            "destination": [
+                "ojota",
+                "ketu",
+                "mile 12",
+                "mile12"
+            ]
+        },
+
+        "Ikeja-Airport Road": {
+            "origin": [
+                "ikeja",
+                "airport",
+                "mmia",
+                "murtala muhammad",
+                "international airport",
+                "airport road"
+            ],
+            "destination": [
+                "ikeja",
+                "airport",
+                "mmia",
+                "murtala muhammad",
+                "international airport",
+                "airport road"
+            ]
+        },
+
+        "Mile 2-Apapa": {
+            "origin": [
+                "mile 2",
+                "mile2",
+                "apapa",
+                "tin can"
+            ],
+            "destination": [
+                "mile 2",
+                "mile2",
+                "apapa",
+                "tin can"
+            ]
+        },
+
+        "Third Mainland Bridge": {
+            "origin": [
+                "yaba",
+                "unilag",
+                "surulere",
+                "lagos mainland",
+                "lagos mainland"
+            ],
+            "destination": [
+                "lagos island",
+                "victoria island",
+                "ikoyi",
+                "marina",
+                "yaba",
+                "unilag",
+                "surulere"
+            ]
+        }
+    }
+
+    # ---------------------------------------------------------
+    # Strong endpoint-pair matching
+    # ---------------------------------------------------------
+
+    explicit_pairs = {
+        "Lekki-Epe Expressway": [
+            ("lekki", "epe"),
+            ("epe", "lekki"),
+            ("sangotedo", "epe"),
+            ("epe", "sangotedo"),
+            ("ibeju", "epe"),
+            ("epe", "ibeju"),
+        ],
+
+        "Ajah-VI": [
+            ("ajah", "victoria island"),
+            ("victoria island", "ajah"),
+            ("ajah", "vi"),
+            ("vi", "ajah"),
+            ("ajah", "ikoyi"),
+            ("ikoyi", "ajah"),
+            ("ajah", "oniru"),
+            ("oniru", "ajah"),
+            ("lekki", "victoria island"),
+            ("victoria island", "lekki"),
+        ],
+
+        "Apapa-Oshodi Expressway": [
+            ("apapa", "oshodi"),
+            ("oshodi", "apapa"),
+            ("apapa", "ilasa"),
+            ("ilasa", "apapa"),
+            ("oshodi", "ilasa"),
+            ("ilasa", "oshodi"),
+        ],
+
+        "Badagry Expressway": [
+            ("badagry", "festac"),
+            ("festac", "badagry"),
+            ("badagry", "mile 2"),
+            ("mile 2", "badagry"),
+            ("badagry", "mile2"),
+            ("mile2", "badagry"),
+
+       # LASU corridor
+            ("lasu", "oshodi"),
+            ("oshodi", "lasu"),
+            ("lagos state university", "oshodi"),
+            ("oshodi", "lagos state university"),
+        ],
+
+        "Agege Motor Road": [
+            ("agege", "ikeja"),
+            ("ikeja", "agege"),
+            ("agege", "ogba"),
+            ("ogba", "agege"),
+            ("agege", "pen cinema"),
+            ("pen cinema", "agege"),
+        ],
+
+        "Ikorodu Road": [
+            ("ikorodu", "ketu"),
+            ("ketu", "ikorodu"),
+            ("ikorodu", "mile 12"),
+            ("mile 12", "ikorodu"),
+            ("ikorodu", "ikeja"),
+            ("ikeja", "ikorodu"),
+            ("palmgrove", "ikorodu"),
+            ("ikorodu", "palmgrove"),
+        ],
+
+        "Ojota-Ketu": [
+            ("ojota", "ketu"),
+            ("ketu", "ojota"),
+        ],
+
+        "Ikeja-Airport Road": [
+            ("ikeja", "airport"),
+            ("airport", "ikeja"),
+            ("ikeja", "mmia"),
+            ("mmia", "ikeja"),
+            ("ikeja", "murtala muhammad"),
+            ("murtala muhammad", "ikeja"),
+            ("ikeja", "international airport"),
+            ("international airport", "ikeja"),
+        ],
+
+        "Mile 2-Apapa": [
+            ("mile 2", "apapa"),
+            ("apapa", "mile 2"),
+            ("mile2", "apapa"),
+            ("apapa", "mile2"),
+            ("tin can", "mile 2"),
+            ("mile 2", "tin can"),
+        ],
+
+        "Third Mainland Bridge": [
+            ("yaba", "lagos island"),
+            ("lagos island", "yaba"),
+            ("surulere", "lagos island"),
+            ("lagos island", "surulere"),
+            ("unilag", "lagos island"),
+            ("lagos island", "unilag"),
+            ("yaba", "victoria island"),
+            ("victoria island", "yaba"),
+        ]
+    }
+
+    # ---------------------------------------------------------
+    # 1. Exact endpoint-pair matching
+    # ---------------------------------------------------------
+
+    for route_name, pairs in explicit_pairs.items():
+
+        for origin_term, destination_term in pairs:
+
+            if (
+                origin_term in origin
+                and destination_term in destination
+            ):
+                return route_name
+
+    # ---------------------------------------------------------
+    # 2. Reverse-direction endpoint matching
+    # ---------------------------------------------------------
+
+    for route_name, pairs in explicit_pairs.items():
+
+        for origin_term, destination_term in pairs:
+
+            if (
+                destination_term in origin
+                and origin_term in destination
+            ):
+                return route_name
+
+    # ---------------------------------------------------------
+    # 3. Score-based matching
+    #
+    # This handles real addresses such as:
+    #
+    # "12 Allen Avenue, Ikeja, Lagos"
+    # "Murtala Muhammed International Airport, Lagos"
+    #
+    # without requiring the address to exactly equal "Ikeja".
+    # ---------------------------------------------------------
+
+    candidates = []
+
+    for route_name, endpoints in ROUTE_ENDPOINTS.items():
+
+        origin_score = sum(
+            1
+            for term in endpoints["origin"]
+            if term in origin
+        )
+
+        destination_score = sum(
+            1
+            for term in endpoints["destination"]
+            if term in destination
+        )
+
+        total_score = origin_score + destination_score
+
+        # Both endpoints must contribute to the match.
+        if origin_score > 0 and destination_score > 0:
+
+            candidates.append(
+                (
+                    total_score,
+                    origin_score,
+                    destination_score,
+                    route_name
+                )
+            )
+
+    # ---------------------------------------------------------
+    # 4. Accept only the strongest unambiguous candidate
+    # ---------------------------------------------------------
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda x: (
+            x[0],
+            x[1],
+            x[2]
+        ),
+        reverse=True
+    )
+
+    best = candidates[0]
+
+    # If two routes have the same score, don't guess.
+    if len(candidates) > 1:
+
+        second = candidates[1]
+
+        if (
+            best[0] == second[0]
+            and best[1] == second[1]
+            and best[2] == second[2]
+        ):
+            return None
+
+    return best[3]
+
+
+def tomtom_traffic_probabilities(delay_ratio):
+    """Convert live TomTom delay into a soft traffic probability signal.
+
+    This is NOT fed into the trained XGBoost pipeline. It is a separate
+    live-data signal used only after XGBoost produces its probabilities.
+    Thresholds: <10% delay = Low, 10-30% = Medium transition, >30% = High.
+    """
+    r = max(0.0, float(delay_ratio))
+
+    if r < 0.10:
+        high = 0.05 + (r / 0.10) * 0.10
+        medium = 0.15 + (r / 0.10) * 0.15
+        low = 1.0 - high - medium
+    elif r < 0.30:
+        t = (r - 0.10) / 0.20
+        low = 0.70 * (1.0 - t) + 0.10 * t
+        medium = 0.25 * (1.0 - t) + 0.40 * t
+        high = 1.0 - low - medium
+    else:
+        t = min((r - 0.30) / 0.50, 1.0)
+        low = 0.10 * (1.0 - t) + 0.03 * t
+        medium = 0.30 * (1.0 - t) + 0.17 * t
+        high = 1.0 - low - medium
+
+    return {"High": high, "Medium": medium, "Low": low}
+
+
+def combine_xgb_and_tomtom(xgb_probability_map, tomtom_probability_map,
+                           xgb_weight=0.65, tomtom_weight=0.35):
+    """Fuse trained XGBoost probabilities with live TomTom probabilities.
+
+    The XGBoost pipeline remains completely unchanged. TomTom is a separate
+    post-model live signal. Weights sum to 1.0.
+    """
+    labels = ["High", "Medium", "Low"]
+    hybrid = {}
+    for label in labels:
+        hybrid[label] = (
+            float(xgb_probability_map.get(label, 0.0)) * xgb_weight
+            + float(tomtom_probability_map.get(label, 0.0)) * tomtom_weight
+        )
+
+    total = sum(hybrid.values())
+    if total > 0:
+        hybrid = {k: v / total for k, v in hybrid.items()}
+    return hybrid
 
 
 def display_route_map(route_info):
@@ -580,9 +994,9 @@ def display_route_map(route_info):
 
 st.markdown("## 🗺️ Live Lagos Route Intelligence")
 st.caption(
-    "Use TomTom to calculate a traffic-aware route. "
-    "The live traffic layer is displayed separately from "
-    "the validated 25-feature XGBoost prediction."
+    "Use TomTom to calculate the live journey. The same journey is "
+    "mapped to one of the 10 routes used by the validated 25-feature "
+    "XGBoost model, so both systems evaluate the same corridor."
 )
 
 route_col1, route_col2 = st.columns(2)
@@ -718,9 +1132,9 @@ if st.session_state.tomtom_route:
         )
 
     st.caption(
-        "TomTom live-route information is provided as a "
-        "real-time traffic intelligence layer. It does not "
-        "replace or alter the 25-feature XGBoost model."
+        "TomTom provides a live traffic signal. The trained 25-feature "
+        "XGBoost pipeline remains unchanged; live traffic is fused with "
+        "its probability output after prediction."
     )
 
 
@@ -811,15 +1225,28 @@ with tab_predict:
     with st.container(border=True):
         st.markdown("### 📍 Where are you going?")
 
-        route = st.selectbox(
-            "Route",
-            [
-                "Ikeja-Airport Road",
-                "Third Mainland Bridge",
-                "Mile 2-Apapa"
-            ],
-            label_visibility="collapsed"
-        )
+        # The model route is no longer selected independently. It is derived
+        # from the same TomTom origin/destination journey used for live traffic.
+        route = None
+        if st.session_state.tomtom_route:
+            route = infer_model_route(
+                st.session_state.tomtom_route.get("origin_label", ""),
+                st.session_state.tomtom_route.get("destination_label", ""),
+            )
+            if route:
+                st.success(f"🛣️ Model route matched to TomTom journey: **{route}**")
+            else:
+                st.warning(
+                    "⚠️ The selected TomTom journey does not confidently match one of "
+                    "the 10 routes used to train the XGBoost model. Prediction will be "
+                    "disabled until a supported model corridor is selected."
+                )
+        else:
+            st.info(
+                "First enter a starting location and destination above, then click "
+                "**Get Live Route & Traffic**. The model route will be derived from "
+                "that same TomTom journey."
+            )
 
         st.markdown("### 🕐 When are you travelling?")
 
@@ -993,8 +1420,29 @@ with tab_predict:
 
     if predict_button:
 
+        if not st.session_state.tomtom_route:
+            st.error(
+                "Please calculate the TomTom route first. The XGBoost model now "
+                "uses the same origin/destination journey as the live traffic layer."
+            )
+            st.stop()
+
+        route = infer_model_route(
+            st.session_state.tomtom_route.get("origin_label", ""),
+            st.session_state.tomtom_route.get("destination_label", ""),
+        )
+
+        if route is None:
+            st.error(
+                "This TomTom journey cannot be confidently mapped to one of the "
+                "10 routes used to train the XGBoost model. Choose a supported "
+                "Lagos corridor instead; the app will not silently predict another route."
+            )
+            st.stop()
+
         # ----------------------------------------------------
-        # Keep ALL 25 model inputs unchanged
+        # Keep ALL 25 model inputs unchanged. The route value now comes
+        # from the SAME TomTom origin/destination journey.
         # ----------------------------------------------------
         input_data = pd.DataFrame({
             "route": [route],
@@ -1026,6 +1474,8 @@ with tab_predict:
 
         try:
             with st.spinner("Analysing traffic patterns..."):
+                # The deployed XGBoost pipeline receives exactly the same
+                # 25 features as before. TomTom is NOT added as a model input.
                 prediction = model.predict(input_data)[0]
                 probabilities = model.predict_proba(input_data)[0]
 
@@ -1036,17 +1486,52 @@ with tab_predict:
                 2: "Medium"
             }
 
-            predicted_class = class_names.get(
+            predicted_class_xgb = class_names.get(
                 int(prediction),
                 str(prediction)
             )
 
-            probability_map = {
+            xgb_probability_map = {
                 class_names.get(int(c), str(c)): float(p)
                 for c, p in zip(model.classes_, probabilities)
             }
 
-            confidence = float(max(probabilities)) * 100
+            # -----------------------------------------------------
+            # LIVE TOMTOM -> POST-MODEL HYBRID SIGNAL
+            # -----------------------------------------------------
+            hybrid_probability_map = xgb_probability_map.copy()
+            tomtom_probability_map = None
+            tomtom_used = False
+
+            if st.session_state.tomtom_route:
+                live_route = st.session_state.tomtom_route
+                delay_ratio = float(
+                    live_route.get("traffic_delay_ratio", 0.0)
+                )
+
+                tomtom_probability_map = tomtom_traffic_probabilities(
+                    delay_ratio
+                )
+
+                hybrid_probability_map = combine_xgb_and_tomtom(
+                    xgb_probability_map,
+                    tomtom_probability_map,
+                    xgb_weight=0.65,
+                    tomtom_weight=0.35,
+                )
+                tomtom_used = True
+
+            # The final class is based on the hybrid signal when live
+            # TomTom data is available; otherwise it safely falls back
+            # to the original XGBoost result.
+            predicted_class = max(
+                hybrid_probability_map,
+                key=hybrid_probability_map.get
+            )
+
+            confidence = (
+                float(hybrid_probability_map[predicted_class]) * 100
+            )
 
             # =================================================
             # TRIP SUMMARY
@@ -1131,6 +1616,31 @@ with tab_predict:
                 st.metric("Confidence", f"{confidence:.1f}%")
 
             # =================================================
+            # LIVE TRAFFIC INFLUENCE
+            # =================================================
+            if tomtom_used and tomtom_probability_map is not None:
+                live_route = st.session_state.tomtom_route
+                delay_ratio = float(live_route.get("traffic_delay_ratio", 0.0))
+                delay_pct = delay_ratio * 100
+
+                st.markdown("### 🛰️ Live traffic influence")
+                traffic_col1, traffic_col2, traffic_col3 = st.columns(3)
+                with traffic_col1:
+                    st.metric("TomTom delay", f"+{live_route['delay_minutes']:.0f} min")
+                with traffic_col2:
+                    st.metric("Delay ratio", f"{delay_pct:.1f}%")
+                with traffic_col3:
+                    st.metric("Live-data weight", "35%")
+
+                live_level = max(tomtom_probability_map, key=tomtom_probability_map.get)
+                st.info(
+                    f"TomTom live traffic currently signals **{live_level.upper()}** "
+                    f"conditions. The final assessment combines **65% XGBoost** "
+                    f"with **35% live TomTom traffic**. The 25-feature trained "
+                    f"pipeline itself is unchanged."
+                )
+
+            # =================================================
             # RECOMMENDATION
             # =================================================
             if predicted_class == "High":
@@ -1199,9 +1709,9 @@ with tab_predict:
             st.markdown("### Prediction probabilities")
 
             probability_display = [
-                ("🔴 High", probability_map.get("High", 0)),
-                ("🟡 Medium", probability_map.get("Medium", 0)),
-                ("🟢 Low", probability_map.get("Low", 0))
+                ("🔴 High", hybrid_probability_map.get("High", 0)),
+                ("🟡 Medium", hybrid_probability_map.get("Medium", 0)),
+                ("🟢 Low", hybrid_probability_map.get("Low", 0))
             ]
 
             for label, probability in probability_display:
@@ -1273,7 +1783,11 @@ with tab_model:
         **Travel conditions → Feature engineering → XGBoost → Traffic class**
 
         The deployed pipeline combines preprocessing and XGBoost
-        classification to predict one of three congestion levels:
+        classification. When a TomTom live route is available, its traffic
+        signal is fused with the XGBoost probabilities after model inference.
+        The trained 25-feature XGBoost pipeline itself is not modified.
+
+        The final assessment predicts one of three congestion levels:
 
         - 🔴 **High**
         - 🟡 **Medium**
@@ -1325,7 +1839,8 @@ with info4:
 
 
 st.caption(
-    "The final deployment pipeline combines preprocessing and "
-    "XGBoost classification. Leakage-prone outcome measurements "
-    "were excluded from the final feature set."
+    "The deployment uses the unchanged 25-feature XGBoost pipeline. "
+    "When available, TomTom live traffic is applied as a separate "
+    "post-model signal (65% XGBoost + 35% live traffic). Leakage-prone "
+    "outcome measurements were excluded from the trained feature set."
 )
